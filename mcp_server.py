@@ -17,7 +17,7 @@ from typing import Any
 import duckdb
 from mcp.server.fastmcp import FastMCP
 
-from dataset_utils import ensure_datasets
+from dataset_utils import EXPECTED_DATASETS, ensure_datasets
 
 ROOT_DIR = Path(__file__).resolve().parent
 DEFAULT_DATASETS_DIR = ROOT_DIR / "datasets"
@@ -34,6 +34,10 @@ _DENIED_SQL = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+
+
+def log_startup(message: str) -> None:
+    print(f"[demomcp] {message}", file=sys.stderr, flush=True)
 
 
 def sanitize_table_name(filename: str) -> str:
@@ -86,6 +90,21 @@ class DataStore:
                     f"SELECT * FROM read_csv_auto('{escaped_path}')"
                 )
                 self.table_mapping[table_name] = str(csv_file.resolve())
+                row_count = self.conn.execute(
+                    f"SELECT COUNT(*) FROM {quoted_table}"
+                ).fetchone()[0]
+                column_count = self.conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM information_schema.columns
+                    WHERE table_name = ?
+                    """,
+                    [table_name],
+                ).fetchone()[0]
+                log_startup(
+                    f"Loaded table '{table_name}': "
+                    f"{row_count:,} rows, {column_count} columns"
+                )
             except Exception as exc:
                 print(f"Error loading {csv_file}: {exc}", file=sys.stderr)
 
@@ -163,8 +182,18 @@ class DataStore:
 def build_store() -> DataStore:
     datasets_dir = Path(os.environ.get("DATASETS_DIR", DEFAULT_DATASETS_DIR))
     if datasets_dir == DEFAULT_DATASETS_DIR:
+        missing = [
+            name for name in EXPECTED_DATASETS if not (datasets_dir / name).is_file()
+        ]
+        if missing:
+            log_startup(
+                f"Extracting {len(missing)} dataset file(s) from datasets.zip"
+            )
         ensure_datasets(ROOT_DIR / "datasets.zip", datasets_dir)
-    return DataStore(datasets_dir)
+    log_startup(f"Loading CSV files from {datasets_dir.resolve()}")
+    data_store = DataStore(datasets_dir)
+    log_startup(f"Data ready: {len(data_store.table_mapping)} table(s) loaded")
+    return data_store
 
 
 mcp = FastMCP("DuckDB CSV Server")
@@ -201,4 +230,5 @@ def get_table_stats(table_name: str) -> dict[str, Any]:
 
 
 if __name__ == "__main__":
+    log_startup("Starting MCP server with stdio transport")
     mcp.run(transport="stdio")
