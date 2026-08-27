@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.12"
 # dependencies = [
-#     "mcp>=1.9.0",
+#     "mcp>=1.9.0,<2",
 #     "duckdb>=1.1.0",
 # ]
 # ///
@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
-from mcp.server import FastMCP
+from mcp.server.fastmcp import FastMCP
 
 from dataset_utils import ensure_datasets
 
