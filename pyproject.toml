@@ -1,0 +1,30 @@
+[project]
+name = "demomcp-strands"
+version = "0.1.0"
+description = "A teaching demo for Strands Agents, MCP data tools, and Agent Skills."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "duckdb>=1.1.0",
+    "mcp>=1.9.0",
+    "python-dotenv>=1.0.0",
+    "strands-agents>=1.0.0",
+]
+
+[project.optional-dependencies]
+openai = [
+    "strands-agents[openai]>=1.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.uv]
+package = false

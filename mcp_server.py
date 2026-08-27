@@ -1,114 +1,204 @@
 # /// script
 # requires-python = ">=3.12"
 # dependencies = [
-#     "mcp",
-#     "duckdb",
-#     "pandas",
+#     "mcp>=1.9.0",
+#     "duckdb>=1.1.0",
 # ]
 # ///
 
-from mcp.server import FastMCP
-import duckdb
-import pandas as pd
-from pathlib import Path
-import re
+from __future__ import annotations
+
 import os
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+import duckdb
+from mcp.server import FastMCP
+
+from dataset_utils import ensure_datasets
+
+ROOT_DIR = Path(__file__).resolve().parent
+DEFAULT_DATASETS_DIR = ROOT_DIR / "datasets"
+MAX_QUERY_ROWS = 500
+
+_SAFE_IDENTIFIER = re.compile(r"[^a-zA-Z0-9_]")
+_READ_ONLY_QUERY = re.compile(r"^\s*(SELECT|WITH)\b", re.IGNORECASE)
+_DENIED_SQL = re.compile(
+    r"\b("
+    r"ATTACH|CALL|COPY|CREATE|DELETE|DETACH|DROP|EXPORT|IMPORT|"
+    r"INSERT|INSTALL|LOAD|MERGE|PRAGMA|TRUNCATE|UPDATE|VACUUM|"
+    r"READ_CSV|READ_CSV_AUTO|READ_JSON|READ_PARQUET|GLOB|"
+    r"HTTPFS|POSTGRES_SCAN|SQLITE_SCAN"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def sanitize_table_name(filename: str) -> str:
+    """Convert a CSV filename to a DuckDB-safe table name."""
+    return _SAFE_IDENTIFIER.sub("_", Path(filename).stem)
+
+
+def validate_read_only_sql(sql: str) -> str:
+    """Validate the narrow read-only SQL subset exposed by this demo server."""
+    statement = sql.strip()
+    if statement.endswith(";"):
+        statement = statement[:-1].strip()
+
+    if not statement:
+        raise ValueError("SQL must not be empty")
+    if ";" in statement:
+        raise ValueError("Only one SQL statement is allowed")
+    if not _READ_ONLY_QUERY.match(statement):
+        raise ValueError("Only SELECT queries and read-only CTEs are allowed")
+    if _DENIED_SQL.search(statement):
+        raise ValueError("The query contains a disallowed operation or external data source")
+    return statement
+
+
+class DataStore:
+    """Owns the in-memory DuckDB connection used by the MCP tools."""
+
+    def __init__(self, datasets_dir: Path) -> None:
+        self.datasets_dir = datasets_dir
+        self.conn = duckdb.connect(":memory:")
+        self.table_mapping: dict[str, str] = {}
+        self._load_csv_files()
+        self.conn.execute("SET enable_external_access = false")
+
+    @staticmethod
+    def _quote_identifier(identifier: str) -> str:
+        return f'"{identifier.replace(chr(34), chr(34) * 2)}"'
+
+    def _load_csv_files(self) -> None:
+        if not self.datasets_dir.exists():
+            return
+
+        for csv_file in sorted(self.datasets_dir.glob("*.csv")):
+            table_name = sanitize_table_name(csv_file.name)
+            quoted_table = self._quote_identifier(table_name)
+            escaped_path = str(csv_file.resolve()).replace("'", "''")
+            try:
+                self.conn.execute(
+                    f"CREATE TABLE {quoted_table} AS "
+                    f"SELECT * FROM read_csv_auto('{escaped_path}')"
+                )
+                self.table_mapping[table_name] = str(csv_file.resolve())
+            except Exception as exc:
+                print(f"Error loading {csv_file}: {exc}", file=sys.stderr)
+
+    def list_tables(self) -> dict[str, Any]:
+        return {
+            "tables": [
+                {"table_name": name, "csv_file": path}
+                for name, path in sorted(self.table_mapping.items())
+            ]
+        }
+
+    def describe_table(self, table_name: str) -> dict[str, Any]:
+        if table_name not in self.table_mapping:
+            return {"error": f"Table '{table_name}' not found"}
+
+        quoted_table = self._quote_identifier(table_name)
+        try:
+            schema = self.conn.execute(f"DESCRIBE {quoted_table}").fetchall()
+            sample = self.conn.execute(
+                f"SELECT * FROM {quoted_table} LIMIT 3"
+            ).fetchall()
+            return {
+                "table_name": table_name,
+                "columns": [{"name": row[0], "type": row[1]} for row in schema],
+                "sample_data": sample,
+            }
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def query_data(self, sql: str, max_rows: int = 200) -> dict[str, Any]:
+        try:
+            statement = validate_read_only_sql(sql)
+            row_limit = max(1, min(max_rows, MAX_QUERY_ROWS))
+            cursor = self.conn.execute(statement)
+            rows = cursor.fetchmany(row_limit + 1)
+            columns = [description[0] for description in cursor.description]
+            truncated = len(rows) > row_limit
+            return {
+                "columns": columns,
+                "data": rows[:row_limit],
+                "row_count": min(len(rows), row_limit),
+                "truncated": truncated,
+                "max_rows": row_limit,
+            }
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def get_table_stats(self, table_name: str) -> dict[str, Any]:
+        if table_name not in self.table_mapping:
+            return {"error": f"Table '{table_name}' not found"}
+
+        quoted_table = self._quote_identifier(table_name)
+        try:
+            row_count = self.conn.execute(
+                f"SELECT COUNT(*) FROM {quoted_table}"
+            ).fetchone()[0]
+            column_count = self.conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM information_schema.columns
+                WHERE table_name = ?
+                """,
+                [table_name],
+            ).fetchone()[0]
+            return {
+                "table_name": table_name,
+                "row_count": row_count,
+                "column_count": column_count,
+                "csv_file": self.table_mapping[table_name],
+            }
+        except Exception as exc:
+            return {"error": str(exc)}
+
+
+def build_store() -> DataStore:
+    datasets_dir = Path(os.environ.get("DATASETS_DIR", DEFAULT_DATASETS_DIR))
+    if datasets_dir == DEFAULT_DATASETS_DIR:
+        ensure_datasets(ROOT_DIR / "datasets.zip", datasets_dir)
+    return DataStore(datasets_dir)
+
 
 mcp = FastMCP("DuckDB CSV Server")
+store = build_store()
 
-# 全局数据库连接
-conn = duckdb.connect(":memory:")
-table_mapping = {}
 
-def sanitize_table_name(filename):
-    """将文件名转换为有效的表名"""
-    name = Path(filename).stem
-    return re.sub(r'[^a-zA-Z0-9_]', '_', name)
+@mcp.tool(description="列出所有可用的数据表。查询前先用它发现数据范围。")
+def list_tables() -> dict[str, Any]:
+    """List available tables and their source CSV files."""
+    return store.list_tables()
 
-def load_csv_files():
-    """加载datasets目录下的所有CSV文件"""
-    datasets_dir = Path(os.environ.get("DATASETS_DIR", "datasets"))
-    if not datasets_dir.exists():
-        return
-    
-    for csv_file in datasets_dir.glob("*.csv"):
-        table_name = sanitize_table_name(csv_file.name)
-        try:
-            conn.execute(f"CREATE TABLE {table_name} AS SELECT * FROM read_csv_auto('{csv_file}')")
-            table_mapping[table_name] = str(csv_file)
-        except Exception as e:
-            print(f"Error loading {csv_file}: {e}")
 
-# 启动时加载CSV文件
-load_csv_files()
+@mcp.tool(description="获取指定表的字段、字段类型和三行样例数据。")
+def describe_table(table_name: str) -> dict[str, Any]:
+    """Describe one table before writing SQL against it."""
+    return store.describe_table(table_name)
 
-@mcp.tool(description="列出所有可用的数据表")
-def list_tables() -> dict:
-    """列出所有可用的数据表及其对应的CSV文件路径"""
-    return {"tables": table_mapping}
 
-@mcp.tool(description="获取指定表的结构信息")
-def describe_table(table_name: str) -> dict:
-    """获取表的列信息和示例数据"""
-    if table_name not in table_mapping:
-        return {"error": f"Table '{table_name}' not found"}
-    
-    try:
-        # 获取表结构
-        schema = conn.execute(f"DESCRIBE {table_name}").fetchall()
-        columns = [{"name": row[0], "type": row[1]} for row in schema]
-        
-        # 获取示例数据
-        sample = conn.execute(f"SELECT * FROM {table_name} LIMIT 3").fetchall()
-        
-        return {
-            "table_name": table_name,
-            "columns": columns,
-            "sample_data": sample
-        }
-    except Exception as e:
-        return {"error": str(e)}
+@mcp.tool(
+    description=(
+        "执行一条只读 DuckDB SQL 查询。仅允许 SELECT/只读 CTE；"
+        "max_rows 可设为 1-500，默认 200。"
+    )
+)
+def query_data(sql: str, max_rows: int = 200) -> dict[str, Any]:
+    """Execute one bounded read-only SQL query."""
+    return store.query_data(sql, max_rows)
 
-@mcp.tool(description="执行SQL查询")
-def query_data(sql: str) -> dict:
-    """执行SQL查询并返回结果"""
-    # 简单的安全检查，只允许SELECT语句
-    if not sql.strip().upper().startswith("SELECT"):
-        return {"error": "Only SELECT queries are allowed"}
-    
-    try:
-        result = conn.execute(sql).fetchall()
-        columns = [desc[0] for desc in conn.description]
-        
-        return {
-            "columns": columns,
-            "data": result,
-            "row_count": len(result)
-        }
-    except Exception as e:
-        return {"error": str(e)}
 
-@mcp.tool(description="获取表的统计信息")
-def get_table_stats(table_name: str) -> dict:
-    """获取表的行数、列数等统计信息"""
-    if table_name not in table_mapping:
-        return {"error": f"Table '{table_name}' not found"}
-    
-    try:
-        # 获取行数
-        row_count = conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
-        
-        # 获取列数
-        col_count = conn.execute(f"SELECT COUNT(*) FROM information_schema.columns WHERE table_name = '{table_name}'").fetchone()[0]
-        
-        return {
-            "table_name": table_name,
-            "row_count": row_count,
-            "column_count": col_count,
-            "csv_file": table_mapping[table_name]
-        }
-    except Exception as e:
-        return {"error": str(e)}
+@mcp.tool(description="获取指定表的行数、列数和来源文件。")
+def get_table_stats(table_name: str) -> dict[str, Any]:
+    """Return basic size metadata for one table."""
+    return store.get_table_stats(table_name)
+
 
 if __name__ == "__main__":
     mcp.run(transport="stdio")
